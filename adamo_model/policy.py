@@ -4,7 +4,7 @@ import json
 from lerobot.lerobot_types import TransitionKey
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.policies.molmoact2.molmoact2_hf_model import inference
-from lerobot.policies.molmoact2.molmoact2_hf_model.modeling_molmoact2 import _cast_to_autocast_dtype, apply_rotary_pos_emb
+from lerobot.policies.molmoact2.molmoact2_hf_model.modeling_molmoact2 import _cast_to_autocast_dtype
 from lerobot.policies.molmoact2.processor_molmoact2 import MolmoAct2MaskedNormalizerProcessorStep, MolmoAct2PackInputsProcessorStep
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
@@ -27,7 +27,8 @@ def capture_cuda_graph(function, pool):
     warmup_stream.wait_stream(torch.cuda.current_stream())
 
     with torch.cuda.stream(warmup_stream):
-        function()
+        for _ in range(2):
+            function()
 
     torch.cuda.current_stream().wait_stream(warmup_stream)
     graph = torch.cuda.CUDAGraph()
@@ -82,17 +83,31 @@ def input_embeddings(backbone, input_ids, images, token_pooling):
     return torch.where(is_image_patch[..., None], embeddings + features[feature_indices], embeddings), features
 
 
-def cache_only_forward(block, hidden_states, position_embeddings, past_key_values, cache_position, **arguments):
+def rotate_half(x):
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def make_cache_only_forward(block):
     attention = block.self_attn
-    _, keys, values = attention.att_proj(block.attn_norm(hidden_states)).split(attention.fused_dims, dim=-1)
-    shape = (*hidden_states.shape[:-1], -1, attention.head_dim)
-    keys = attention.k_norm(keys.view(shape)).transpose(1, 2)
-    cos, sin = position_embeddings
-    keys = apply_rotary_pos_emb(keys, keys, cos, sin)[1]
-    past_key_values.update(
-        keys, values.view(shape).transpose(1, 2), attention.layer_idx, {"sin": sin, "cos": cos, "cache_position": cache_position}
-    )
-    return (hidden_states,)
+    query_dim, key_dim, value_dim = attention.fused_dims
+    key_value_weight = attention.att_proj.weight[query_dim:].contiguous()
+    key_value_bias = None if attention.att_proj.bias is None else attention.att_proj.bias[query_dim:].contiguous()
+
+    def forward(hidden_states, position_embeddings, past_key_values, cache_position, **arguments):
+        keys, values = torch.nn.functional.linear(block.attn_norm(hidden_states), key_value_weight, key_value_bias).split(
+            (key_dim, value_dim), dim=-1
+        )
+        shape = (*hidden_states.shape[:-1], -1, attention.head_dim)
+        keys = attention.k_norm(keys.view(shape)).transpose(1, 2)
+        cos, sin = position_embeddings
+        keys = keys * cos.unsqueeze(1) + rotate_half(keys) * sin.unsqueeze(1)
+        past_key_values.update(
+            keys, values.view(shape).transpose(1, 2), attention.layer_idx, {"sin": sin, "cos": cos, "cache_position": cache_position}
+        )
+        return (hidden_states,)
+
+    return forward
 
 
 def guidance_weight(t):
@@ -134,8 +149,12 @@ class MolmoAct2:
                 module.to(torch.bfloat16)
 
         self.backbone = self.policy._backbone()
+        self.backbone.vision_backbone.encode_image = torch.compile(self.backbone.vision_backbone.encode_image, fullgraph=True)
+        for block in self.backbone.transformer.blocks[:-1]:
+            block.forward = torch.compile(block.forward, dynamic=True)
         last_block = self.backbone.transformer.blocks[-1]
-        last_block.forward = functools.partial(cache_only_forward, last_block)
+        last_block.forward = make_cache_only_forward(last_block)
+        self.backbone.transformer.ln_f = torch.nn.Identity()
         self.backbone.build_batched_images = batched_images
         self.backbone.build_input_embeddings = functools.partial(input_embeddings, self.backbone)
         self.action_expert = self.backbone._require_action_expert()
@@ -228,16 +247,19 @@ class MolmoAct2:
     def bucket_flow(self, batch, noise, prefix, weights):
         return self.guided_flow(*self.flow_inputs(batch, noise), prefix, weights)
 
-    def capture_guided_flows(self, arguments, context_lengths):
-        graph_arguments = torch.utils._pytree.tree_map(torch.clone, self.padded_arguments(*arguments))
-        graph_batch, graph_noise, graph_prefix, graph_weights = graph_arguments
-        pool = torch.cuda.graph_pool_handle()
+    def capture_bucket(self, length):
+        graph_batch, graph_noise, graph_prefix, graph_weights = self.graph_arguments
+        bucket_batch = trailing(graph_batch, length, self.padding_values)
+        flow = functools.partial(self.bucket_flow, bucket_batch, graph_noise, graph_prefix, graph_weights)
+        graph, graph_output = capture_cuda_graph(flow, self.pool)
+        self.graphs[length] = graph, self.graph_arguments, graph_output
 
-        for length in context_lengths:
-            bucket_batch = trailing(graph_batch, length, self.padding_values)
-            flow = functools.partial(self.bucket_flow, bucket_batch, graph_noise, graph_prefix, graph_weights)
-            graph, graph_output = capture_cuda_graph(flow, pool)
-            self.graphs[length] = graph, graph_arguments, graph_output
+    def capture_guided_flows(self, arguments, context_lengths):
+        self.graph_arguments = torch.utils._pytree.tree_map(torch.clone, self.padded_arguments(*arguments))
+        self.pool = torch.cuda.graph_pool_handle()
+
+        for length in reversed(list(context_lengths)):
+            self.capture_bucket(length)
 
         compile_cache.save_new()
 
@@ -259,6 +281,7 @@ class MolmoAct2:
 
             if context_lengths:
                 self.capture_guided_flows(arguments, context_lengths)
+                return None
 
             trajectory = self.replay_guided_flow(arguments)
 

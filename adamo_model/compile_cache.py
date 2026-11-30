@@ -24,8 +24,11 @@ def load():
 
 def save_new():
     if counters["inductor"]["fxgraph_cache_miss"]:
+        artifacts = torch.compiler.save_cache_artifacts()
+        if not artifacts:
+            return
         cache_directory = directory()
         cache_directory.mkdir(parents=True, exist_ok=True)
         partial = cache_directory / f"{uuid.uuid4().hex}.partial"
-        partial.write_bytes(torch.compiler.save_cache_artifacts()[0])
+        partial.write_bytes(artifacts[0])
         partial.rename(partial.with_suffix(".bin"))
