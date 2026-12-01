@@ -1,46 +1,28 @@
 import functools
 import json
+from pathlib import Path
 
 from lerobot.lerobot_types import TransitionKey
 from lerobot.utils.constants import ACTION, OBS_STATE
-from lerobot.policies.molmoact2.molmoact2_hf_model import inference
+from lerobot.policies import molmoact2
 from lerobot.policies.molmoact2.molmoact2_hf_model.modeling_molmoact2 import _cast_to_autocast_dtype
 from lerobot.policies.molmoact2.processor_molmoact2 import MolmoAct2MaskedNormalizerProcessorStep, MolmoAct2PackInputsProcessorStep
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 import numpy
-from runtime import model_storage
+from runtime import cuda_graphs, model_storage
+from runtime.compile_cache import CompileCache
 import torch
 import torchvision
 from transformers import BatchFeature
 
-from adamo_model import compile_cache, model
+from adamo_model import model
 from adamo_model.trainer import STATISTICS_FILE, TRAINABLE_FILE
 
 
 MAX_GUIDANCE_WEIGHT = RTCConfig.max_guidance_weight
 CONTEXT_LENGTH_MULTIPLE = 16
-
-
-def capture_cuda_graph(function, pool):
-    warmup_stream = torch.cuda.Stream()
-    warmup_stream.wait_stream(torch.cuda.current_stream())
-
-    with torch.cuda.stream(warmup_stream):
-        for _ in range(2):
-            function()
-
-    torch.cuda.current_stream().wait_stream(warmup_stream)
-    graph = torch.cuda.CUDAGraph()
-
-    with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
-        output = function()
-
-    return graph, output
-
-
-def bucketed(length):
-    return -(-length // CONTEXT_LENGTH_MULTIPLE) * CONTEXT_LENGTH_MULTIPLE
+COMPILE_CACHE = CompileCache("molmoact2", [Path(molmoact2.__file__).parent, Path(__file__).parent])
 
 
 def left_padded(batch, length, padding_values):
@@ -158,7 +140,7 @@ class MolmoAct2:
         self.backbone.build_batched_images = batched_images
         self.backbone.build_input_embeddings = functools.partial(input_embeddings, self.backbone)
         self.action_expert = self.backbone._require_action_expert()
-        self.velocity = torch.compile(self.action_expert.forward_with_context, dynamic=True)
+        self.predict_velocity = torch.compile(self.action_expert.forward_with_context, dynamic=True)
         self.step_count = int(self.backbone.config.flow_matching_num_steps)
 
         with torch.no_grad(), self.policy._autocast_context():
@@ -172,14 +154,15 @@ class MolmoAct2:
         pack.processor.image_processor.preprocess = CudaImageProcessor(pack.processor.image_processor).preprocess
         pad_token_id = pack.processor.tokenizer.pad_token_id
         self.padding_values = {"input_ids": pad_token_id, "attention_mask": 0, "position_ids": 0, "token_type_ids": 0}
-        self.longest_context_length = bucketed(
+        self.longest_context_length = cuda_graphs.bucketed(
             pack._resolve_max_sequence_length(
                 num_images=len(mapping["images"]),
                 state_dim=len(statistics[OBS_STATE]["q01"]),
                 action_dim=1,
                 action_horizon=mapping["action_horizon"],
                 include_discrete_action=False,
-            )
+            ),
+            CONTEXT_LENGTH_MULTIPLE,
         )
         self.normalizer = next(
             step for step in preprocessor.steps if isinstance(step, MolmoAct2MaskedNormalizerProcessorStep)
@@ -224,66 +207,52 @@ class MolmoAct2:
             device=trajectory.device,
             dtype=trajectory.dtype,
         )
-        return inference._ActionFlowInputs(trajectory, context, self.modulations, batch["action_dim_is_pad"]), self.step_count
+        return trajectory, context
 
-    def guided_flow(self, inputs, steps, prefix, weights):
-        trajectory = inputs.trajectory
+    def guided_flow(self, batch, noise, prefix, weights):
+        trajectory, context = self.flow_inputs(batch, noise)
 
-        for index in range(steps):
-            t = index / steps
-            modulation = inputs.modulations[index]
-            v_t = self.mask(
-                self.velocity(trajectory, modulation.conditioning, context=inputs.context, modulation=modulation),
-                inputs.action_dim_is_pad,
+        for index, modulation in enumerate(self.modulations):
+            t = index / self.step_count
+            velocity = self.mask(
+                self.predict_velocity(trajectory, modulation.conditioning, context=context, modulation=modulation),
+                batch["action_dim_is_pad"],
             )
-            correction = (prefix - trajectory - (1 - t) * v_t) * weights
-            trajectory = self.mask(trajectory + (v_t + guidance_weight(t) * correction) / steps, inputs.action_dim_is_pad)
+            correction = (prefix - trajectory - (1 - t) * velocity) * weights
+            trajectory = self.mask(trajectory + (velocity + guidance_weight(t) * correction) / self.step_count, batch["action_dim_is_pad"])
 
         return trajectory
 
-    def padded_arguments(self, batch, noise, prefix, weights):
-        return left_padded(batch, self.longest_context_length, self.padding_values), noise, prefix, weights
-
-    def bucket_flow(self, batch, noise, prefix, weights):
-        return self.guided_flow(*self.flow_inputs(batch, noise), prefix, weights)
-
-    def capture_bucket(self, length):
-        graph_batch, graph_noise, graph_prefix, graph_weights = self.graph_arguments
-        bucket_batch = trailing(graph_batch, length, self.padding_values)
-        flow = functools.partial(self.bucket_flow, bucket_batch, graph_noise, graph_prefix, graph_weights)
-        graph, graph_output = capture_cuda_graph(flow, self.pool)
-        self.graphs[length] = graph, self.graph_arguments, graph_output
+    def flow_arguments(self, batch, action_size, prefix, inference_delay):
+        noise = torch.randn(1, self.horizon, self.backbone.config.max_action_dim, device="cuda")
+        guided_prefix = torch.zeros_like(noise)
+        guided_prefix[:, : len(prefix), :action_size] = self.normalized(prefix)
+        weights = self.prefix_weights(inference_delay, len(prefix), self.horizon).to("cuda")[None, :, None]
+        model_inputs = {**self.policy._model_inputs(batch), "action_dim_is_pad": batch["action_dim_is_pad"]}
+        return left_padded(model_inputs, self.longest_context_length, self.padding_values), noise, guided_prefix, weights
 
     def capture_guided_flows(self, arguments, context_lengths):
-        self.graph_arguments = torch.utils._pytree.tree_map(torch.clone, self.padded_arguments(*arguments))
-        self.pool = torch.cuda.graph_pool_handle()
+        self.graph_arguments = torch.utils._pytree.tree_map(torch.clone, arguments)
+        graph_batch, *graph_tensors = self.graph_arguments
+        pool = torch.cuda.graph_pool_handle()
 
-        for length in reversed(list(context_lengths)):
-            self.capture_bucket(length)
+        for length in reversed(context_lengths):
+            flow = functools.partial(self.guided_flow, trailing(graph_batch, length, self.padding_values), *graph_tensors)
+            self.graphs[length] = cuda_graphs.capture(flow, pool)
 
-        compile_cache.save_new()
+        COMPILE_CACHE.save_new()
 
     def replay_guided_flow(self, arguments):
-        graph, graph_arguments, graph_output = self.graphs[bucketed(int(arguments[0]["attention_mask"].sum()))]
-        torch.utils._pytree.tree_map(torch.Tensor.copy_, graph_arguments, self.padded_arguments(*arguments))
+        graph, graph_output = self.graphs[cuda_graphs.bucketed(int(arguments[0]["attention_mask"].sum()), CONTEXT_LENGTH_MULTIPLE)]
+        torch.utils._pytree.tree_map(torch.Tensor.copy_, self.graph_arguments, arguments)
         graph.replay()
         return graph_output.clone()
 
-    def guided_actions(self, batch, prefix, inference_delay, context_lengths=()):
+    def guided_actions(self, batch, prefix, inference_delay):
         action_size = self.policy._output_action_dim(batch)
 
         with torch.no_grad(), self.policy._autocast_context():
-            noise = torch.randn(1, self.horizon, self.backbone.config.max_action_dim, device="cuda")
-            guided_prefix = torch.zeros_like(noise)
-            guided_prefix[:, : len(prefix), :action_size] = self.normalized(prefix)
-            weights = self.prefix_weights(inference_delay, len(prefix), self.horizon).to("cuda")[None, :, None]
-            arguments = {**self.policy._model_inputs(batch), "action_dim_is_pad": batch["action_dim_is_pad"]}, noise, guided_prefix, weights
-
-            if context_lengths:
-                self.capture_guided_flows(arguments, context_lengths)
-                return None
-
-            trajectory = self.replay_guided_flow(arguments)
+            trajectory = self.replay_guided_flow(self.flow_arguments(batch, action_size, prefix, inference_delay))
 
         return trajectory[:, :, :action_size].float()
 
@@ -298,9 +267,12 @@ class MolmoAct2:
     def infer(self, observation, task, prefix=None, inference_delay=0, real_time_chunking=True):
         if not self.graphs:
             empty_task_batch = self.preprocessed(observation, "")
-            shortest_context_length = bucketed(int(empty_task_batch["attention_mask"].sum()))
+            shortest_context_length = cuda_graphs.bucketed(int(empty_task_batch["attention_mask"].sum()), CONTEXT_LENGTH_MULTIPLE)
             context_lengths = range(shortest_context_length, self.longest_context_length + 1, CONTEXT_LENGTH_MULTIPLE)
-            self.guided_actions(empty_task_batch, self.empty_prefix, 0, context_lengths)
+
+            with torch.no_grad(), self.policy._autocast_context():
+                arguments = self.flow_arguments(empty_task_batch, self.policy._output_action_dim(empty_task_batch), self.empty_prefix, 0)
+                self.capture_guided_flows(arguments, context_lengths)
 
         guiding_prefix = prefix if real_time_chunking and prefix is not None else self.empty_prefix
         actions = self.guided_actions(self.preprocessed(observation, task), guiding_prefix, inference_delay)
@@ -308,7 +280,7 @@ class MolmoAct2:
 
 
 def load(policy):
-    compile_cache.load()
+    COMPILE_CACHE.load()
 
     if "model_weights" in policy:
         weights = model_storage.fetch(policy["model_weights"])
