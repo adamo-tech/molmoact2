@@ -1,4 +1,5 @@
 import functools
+import itertools
 import json
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from adamo_model.trainer import STATISTICS_FILE, TRAINABLE_FILE
 
 MAX_GUIDANCE_WEIGHT = RTCConfig.max_guidance_weight
 CONTEXT_LENGTH_MULTIPLE = 16
+SEED = 0
 COMPILE_CACHE = CompileCache("molmoact2", [Path(molmoact2.__file__).parent, Path(__file__).parent])
 
 
@@ -92,6 +94,10 @@ def make_cache_only_forward(block):
     return forward
 
 
+def modulation_tensors(modulations):
+    return [tensor for modulation in modulations for tensor in (modulation.conditioning, *itertools.chain(*modulation.block_modulations), *modulation.final_modulation)]
+
+
 def guidance_weight(t):
     if t == 0:
         return MAX_GUIDANCE_WEIGHT
@@ -142,11 +148,29 @@ class MolmoAct2:
         self.action_expert = self.backbone._require_action_expert()
         self.predict_velocity = torch.compile(self.action_expert.forward_with_context, dynamic=True)
         self.step_count = int(self.backbone.config.flow_matching_num_steps)
+        self.modulations = self.prepared_modulations()
+        self.graph_key = None
+        self.use_mapping(preprocessor, postprocessor, statistics, mapping)
 
+    def prepared_modulations(self):
         with torch.no_grad(), self.policy._autocast_context():
             timesteps = [torch.full((1,), index / self.step_count, device="cuda") for index in range(self.step_count)]
-            self.modulations = self.action_expert.prepare_modulation_cache(timesteps)
+            return self.action_expert.prepare_modulation_cache(timesteps)
 
+    def merge_trainable(self, path, lora_rank):
+        model.merge_trainable(self.policy, path, lora_rank)
+
+        for target, source in zip(modulation_tensors(self.modulations), modulation_tensors(self.prepared_modulations()), strict=True):
+            target.copy_(source)
+
+    def use_mapping(self, preprocessor, postprocessor, statistics, mapping):
+        graph_key = (len(mapping["images"]), len(statistics[OBS_STATE]["q01"]), mapping["action_horizon"], mapping["setup_type"], mapping["control_mode"])
+
+        if graph_key != self.graph_key:
+            self.graph_key = graph_key
+            self.graphs = {}
+
+        self.generator = torch.Generator(device="cuda").manual_seed(SEED)
         self.preprocessor = preprocessor
         self.postprocessor = postprocessor
         pack = next(step for step in preprocessor.steps if isinstance(step, MolmoAct2PackInputsProcessorStep))
@@ -174,7 +198,7 @@ class MolmoAct2:
         self.action_sizes = mapping.get("action_sizes")
         self.horizon = mapping["action_horizon"]
         self.refill_step_index = self.horizon // 2
-        self.graphs = {}
+        return self
 
     def normalized(self, actions):
         transition = {TransitionKey.ACTION: torch.from_numpy(actions[None]).to("cuda")}
@@ -223,8 +247,7 @@ class MolmoAct2:
 
         return trajectory
 
-    def flow_arguments(self, batch, action_size, prefix, inference_delay):
-        noise = torch.randn(1, self.horizon, self.backbone.config.max_action_dim, device="cuda")
+    def flow_arguments(self, batch, action_size, prefix, inference_delay, noise):
         guided_prefix = torch.zeros_like(noise)
         guided_prefix[:, : len(prefix), :action_size] = self.normalized(prefix)
         weights = self.prefix_weights(inference_delay, len(prefix), self.horizon).to("cuda")[None, :, None]
@@ -252,7 +275,8 @@ class MolmoAct2:
         action_size = self.policy._output_action_dim(batch)
 
         with torch.no_grad(), self.policy._autocast_context():
-            trajectory = self.replay_guided_flow(self.flow_arguments(batch, action_size, prefix, inference_delay))
+            noise = torch.randn(1, self.horizon, self.backbone.config.max_action_dim, device="cuda", generator=self.generator)
+            trajectory = self.replay_guided_flow(self.flow_arguments(batch, action_size, prefix, inference_delay, noise))
 
         return trajectory[:, :, :action_size].float()
 
@@ -271,7 +295,8 @@ class MolmoAct2:
             context_lengths = range(shortest_context_length, self.longest_context_length + 1, CONTEXT_LENGTH_MULTIPLE)
 
             with torch.no_grad(), self.policy._autocast_context():
-                arguments = self.flow_arguments(empty_task_batch, self.policy._output_action_dim(empty_task_batch), self.empty_prefix, 0)
+                noise = torch.zeros(1, self.horizon, self.backbone.config.max_action_dim, device="cuda")
+                arguments = self.flow_arguments(empty_task_batch, self.policy._output_action_dim(empty_task_batch), self.empty_prefix, 0, noise)
                 self.capture_guided_flows(arguments, context_lengths)
 
         guiding_prefix = prefix if real_time_chunking and prefix is not None else self.empty_prefix
@@ -279,16 +304,22 @@ class MolmoAct2:
         return self.postprocessor(actions)[0].numpy()
 
 
-def load(policy):
-    COMPILE_CACHE.load()
+def load(policy, warm=None):
+    if warm is None:
+        COMPILE_CACHE.load()
 
     if "model_weights" in policy:
         weights = model_storage.fetch(policy["model_weights"])
         mapping = json.loads((weights / "mapping.json").read_text())
         statistics = json.loads((weights / STATISTICS_FILE).read_text())
-        molmoact2_policy, preprocessor, postprocessor = model.policy(
-            model.checkpoint(model.CHECKPOINTS[mapping["base_model"]]), mapping, statistics, lora_rank=mapping["rank"]
-        )
+        checkpoint = model.checkpoint(model.CHECKPOINTS[mapping["base_model"]])
+
+        if warm is not None:
+            warm.merge_trainable(weights / TRAINABLE_FILE, mapping["rank"])
+            warm.policy._override_loaded_max_action_horizon(mapping["action_horizon"])
+            return warm.use_mapping(*model.processors(checkpoint, mapping, statistics), statistics, mapping)
+
+        molmoact2_policy, preprocessor, postprocessor = model.policy(checkpoint, mapping, statistics, lora_rank=mapping["rank"])
         model.load_trainable(molmoact2_policy, weights / TRAINABLE_FILE)
         molmoact2_policy.model = molmoact2_policy.model.merge_and_unload()
         return MolmoAct2(molmoact2_policy, preprocessor, postprocessor, statistics, mapping)
@@ -297,4 +328,8 @@ def load(policy):
     metadata = model.tag_metadata(checkpoint, model.NORM_TAGS[policy["base_model"]])
     mapping = model.tag_mapping(policy["mapping"], metadata)
     statistics = model.tag_statistics(metadata)
+
+    if warm is not None:
+        return warm.use_mapping(*model.processors(checkpoint, mapping, statistics), statistics, mapping)
+
     return MolmoAct2(*model.policy(checkpoint, mapping, statistics), statistics, mapping)
