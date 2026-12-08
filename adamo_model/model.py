@@ -36,6 +36,9 @@ MAX_ACTION_SIZE = MolmoAct2Config.expected_max_action_dim
 IMAGE_PREFIX = "observation.images."
 IMAGE_SIZE = 378
 CONTROL_MODE = "absolute joint pose"
+PEFT_PREFIX = "model.base_model.model."
+LORA_A_SUFFIX = ".lora_A.default.weight"
+LORA_B_SUFFIX = ".lora_B.default.weight"
 
 
 def checkpoint(uri):
@@ -112,9 +115,9 @@ def prompt_setup(parts):
     }
 
 
-def policy(checkpoint_directory, mapping, statistics, lora_rank=None, is_training=False):
+def policy_config(checkpoint_directory, mapping, statistics, lora_rank=None, is_training=False):
     image_keys = [IMAGE_PREFIX + key for key in mapping["images"]]
-    config = MolmoAct2Config(
+    return MolmoAct2Config(
         checkpoint_path=str(checkpoint_directory),
         chunk_size=mapping["action_horizon"],
         n_action_steps=mapping["action_horizon"],
@@ -137,6 +140,14 @@ def policy(checkpoint_directory, mapping, statistics, lora_rank=None, is_trainin
         compile_model=is_training,
         device="cuda",
     )
+
+
+def processors(checkpoint_directory, mapping, statistics):
+    return make_molmoact2_pre_post_processors(policy_config(checkpoint_directory, mapping, statistics), dataset_stats=statistics)
+
+
+def policy(checkpoint_directory, mapping, statistics, lora_rank=None, is_training=False):
+    config = policy_config(checkpoint_directory, mapping, statistics, lora_rank, is_training)
     preprocessor, postprocessor = make_molmoact2_pre_post_processors(config, dataset_stats=statistics)
     return MolmoAct2Policy(config).to("cuda"), preprocessor, postprocessor
 
@@ -148,6 +159,21 @@ def load_trainable(molmoact2_policy, path):
     for name, parameter in molmoact2_policy.named_parameters():
         if parameter.requires_grad:
             parameter.copy_(trainable[name])
+
+
+@torch.no_grad()
+def merge_trainable(molmoact2_policy, path, lora_rank):
+    trainable = load_file(path, device="cuda")
+    lora_scaling = MolmoAct2Config.lora_alpha / lora_rank
+
+    for name, value in trainable.items():
+        target_name = "model." + name.removeprefix(PEFT_PREFIX)
+
+        if name.endswith(LORA_A_SUFFIX):
+            weight = molmoact2_policy.get_parameter(target_name.removesuffix(LORA_A_SUFFIX) + ".weight")
+            weight += trainable[name.removesuffix(LORA_A_SUFFIX) + LORA_B_SUFFIX] @ value * lora_scaling
+        elif not name.endswith(LORA_B_SUFFIX):
+            molmoact2_policy.get_parameter(target_name).copy_(value)
 
 
 def clipped_passthrough(values, feature_statistics):
