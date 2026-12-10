@@ -31,6 +31,7 @@ NORM_TAGS = {
     "allenai/MolmoAct2-DROID": "franka_droid",
     "allenai/MolmoAct2-SO100_101": "so100_so101_molmoact2",
 }
+HOSTED_NORM_TAGS = {**NORM_TAGS, "allenai/MolmoAct2": "franka_droid"}
 ACTION_HORIZON = 30
 MAX_ACTION_SIZE = MolmoAct2Config.expected_max_action_dim
 IMAGE_PREFIX = "observation.images."
