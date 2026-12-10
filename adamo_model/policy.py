@@ -325,7 +325,7 @@ def load(policy, warm=None):
         return MolmoAct2(molmoact2_policy, preprocessor, postprocessor, statistics, mapping)
 
     checkpoint = model.checkpoint(policy["checkpoint"])
-    metadata = model.tag_metadata(checkpoint, model.NORM_TAGS[policy["base_model"]])
+    metadata = model.tag_metadata(checkpoint, model.HOSTED_NORM_TAGS[policy["base_model"]])
     mapping = model.tag_mapping(policy["mapping"], metadata)
     statistics = model.tag_statistics(metadata)
 
