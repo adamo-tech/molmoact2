@@ -324,8 +324,14 @@ def load(policy, warm=None):
         molmoact2_policy.model = molmoact2_policy.model.merge_and_unload()
         return MolmoAct2(molmoact2_policy, preprocessor, postprocessor, statistics, mapping)
 
-    checkpoint = model.checkpoint(policy["checkpoint"])
-    metadata = model.tag_metadata(checkpoint, model.HOSTED_NORM_TAGS[policy["base_model"]])
+    if policy.get("is_uploaded"):
+        checkpoint = model.uploaded_checkpoint(policy["checkpoint"], policy["base_model"], policy["norm_tag"])
+        norm_tag = policy["norm_tag"]
+    else:
+        checkpoint = model.checkpoint(policy["checkpoint"])
+        norm_tag = model.HOSTED_NORM_TAGS[policy["base_model"]]
+
+    metadata = model.tag_metadata(checkpoint, norm_tag)
     mapping = model.tag_mapping(policy["mapping"], metadata)
     statistics = model.tag_statistics(metadata)
 
