@@ -54,10 +54,11 @@ def uploaded_checkpoint(uri, base_model, norm_tag):
     norm_stats = json.loads((upload_directory / "norm_stats.json").read_text())
     config = json.loads((upload_directory / "config.json").read_text())
     base_config = json.loads((base_directory / "config.json").read_text())
-    token_keys = sorted(
+    code_keys = ("auto_map", "_name_or_path")
+    changed_keys = sorted(
         key
-        for key, value in config.items()
-        if key.endswith(("_id", "_tokens")) and key in base_config and value != base_config[key]
+        for key in config.keys() | base_config.keys()
+        if key not in (*code_keys, "max_action_horizon", "transformers_version", "dtype") and config.get(key) != base_config.get(key)
     )
 
     if norm_stats["norm_mode"] != "q01_q99":
@@ -70,12 +71,11 @@ def uploaded_checkpoint(uri, base_model, norm_tag):
             f"norm_tag is {norm_tag}, and this checkpoint's norm_stats.json has {', '.join(norm_stats['metadata_by_tag'])}. Set norm_tag to one of them."
         )
 
-    if token_keys:
+    if changed_keys:
         raise ValueError(
-            f"This checkpoint's {', '.join(token_keys)} differ from {base_model}'s, and hosted inference uses {base_model}'s tokenizer and prompt format. Fine-tune {base_model} with the training script's default token options, convert the checkpoint and upload it again."
+            f"This checkpoint's {', '.join(changed_keys)} differ from {base_model}'s config.json. Hosted inference runs {base_model}'s architecture, tokenizer and prompt format, and only max_action_horizon may differ. Fine-tune {base_model} with the training script's default options, convert the checkpoint and upload it again."
         )
 
-    code_keys = ("auto_map", "_name_or_path")
     uploaded_names = ("config.json", "norm_stats.json", "model.safetensors.index.json")
     checkpoint_directory = Path(tempfile.mkdtemp())
     files = [
@@ -212,6 +212,16 @@ def load_trainable(molmoact2_policy, path):
     for name, parameter in molmoact2_policy.named_parameters():
         if parameter.requires_grad:
             parameter.copy_(trainable[name])
+
+
+@torch.no_grad()
+def copy_checkpoint(molmoact2_policy, checkpoint_directory):
+    targets = molmoact2_policy.model.state_dict()
+
+    for path in checkpoint_directory.glob("model*.safetensors"):
+        for name, value in load_file(path, device="cuda").items():
+            if name in targets:
+                targets[name].copy_(value)
 
 
 @torch.no_grad()
