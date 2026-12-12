@@ -3,6 +3,7 @@ import itertools
 import json
 from pathlib import Path
 
+from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.lerobot_types import TransitionKey
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.policies import molmoact2
@@ -159,18 +160,25 @@ class MolmoAct2:
 
     def merge_trainable(self, path, lora_rank):
         model.merge_trainable(self.policy, path, lora_rank)
+        self.refresh_modulations()
 
+    def copy_checkpoint(self, checkpoint_directory):
+        model.copy_checkpoint(self.policy, checkpoint_directory)
+        self.refresh_modulations()
+
+    def refresh_modulations(self):
         for target, source in zip(modulation_tensors(self.modulations), modulation_tensors(self.prepared_modulations()), strict=True):
             target.copy_(source)
 
     def use_mapping(self, preprocessor, postprocessor, statistics, mapping):
-        graph_key = (len(mapping["images"]), len(statistics[OBS_STATE]["q01"]), mapping["action_horizon"], mapping["setup_type"], mapping["control_mode"])
+        graph_key = (len(mapping["images"]), len(statistics[OBS_STATE]["q01"]), len(statistics[ACTION]["q01"]), mapping["action_horizon"], mapping["setup_type"], mapping["control_mode"])
 
         if graph_key != self.graph_key:
             self.graph_key = graph_key
             self.graphs = {}
 
         self.generator = torch.Generator(device="cuda").manual_seed(SEED)
+        self.policy.config.output_features = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(len(statistics[ACTION]["q01"]),))}
         self.preprocessor = preprocessor
         self.postprocessor = postprocessor
         pack = next(step for step in preprocessor.steps if isinstance(step, MolmoAct2PackInputsProcessorStep))
@@ -324,12 +332,22 @@ def load(policy, warm=None):
         molmoact2_policy.model = molmoact2_policy.model.merge_and_unload()
         return MolmoAct2(molmoact2_policy, preprocessor, postprocessor, statistics, mapping)
 
-    checkpoint = model.checkpoint(policy["checkpoint"])
-    metadata = model.tag_metadata(checkpoint, model.HOSTED_NORM_TAGS[policy["base_model"]])
+    if policy.get("is_uploaded"):
+        checkpoint = model.uploaded_checkpoint(policy["checkpoint"], policy["base_model"], policy["norm_tag"])
+        norm_tag = policy["norm_tag"]
+    else:
+        checkpoint = model.checkpoint(policy["checkpoint"])
+        norm_tag = model.HOSTED_NORM_TAGS[policy["base_model"]]
+
+    metadata = model.tag_metadata(checkpoint, norm_tag)
     mapping = model.tag_mapping(policy["mapping"], metadata)
     statistics = model.tag_statistics(metadata)
 
-    if warm is not None:
-        return warm.use_mapping(*model.processors(checkpoint, mapping, statistics), statistics, mapping)
+    if warm is None:
+        return MolmoAct2(*model.policy(checkpoint, mapping, statistics), statistics, mapping)
 
-    return MolmoAct2(*model.policy(checkpoint, mapping, statistics), statistics, mapping)
+    if policy.get("is_uploaded"):
+        warm.copy_checkpoint(checkpoint)
+        warm.policy._override_loaded_max_action_horizon(mapping["action_horizon"])
+
+    return warm.use_mapping(*model.processors(checkpoint, mapping, statistics), statistics, mapping)

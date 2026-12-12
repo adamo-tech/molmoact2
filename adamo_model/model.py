@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+import tempfile
 
 from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.policies.molmoact2.configuration_molmoact2 import MolmoAct2Config
@@ -44,6 +46,56 @@ LORA_B_SUFFIX = ".lora_B.default.weight"
 
 def checkpoint(uri):
     return model_storage.fetch(uri, CHECKPOINT_CHECKSUMS[uri])
+
+
+def uploaded_checkpoint(uri, base_model, norm_tag):
+    upload_directory = model_storage.fetch(uri)
+    base_directory = checkpoint(CHECKPOINTS[base_model])
+    norm_stats = json.loads((upload_directory / "norm_stats.json").read_text())
+    config = json.loads((upload_directory / "config.json").read_text())
+    base_config = json.loads((base_directory / "config.json").read_text())
+    code_keys = ("auto_map", "_name_or_path")
+    changed_keys = sorted(
+        key
+        for key in config.keys() | base_config.keys()
+        if key not in (*code_keys, "max_action_horizon", "transformers_version", "dtype") and config.get(key) != base_config.get(key)
+    )
+
+    if norm_stats["norm_mode"] != "q01_q99":
+        raise ValueError(
+            f"This checkpoint was trained with norm_mode {norm_stats['norm_mode']}, and hosted inference only runs q01_q99. Train with `--norm_mode q01_q99`, convert the checkpoint and upload it again."
+        )
+
+    if norm_tag not in norm_stats["metadata_by_tag"]:
+        raise ValueError(
+            f"norm_tag is {norm_tag}, and this checkpoint's norm_stats.json has {', '.join(norm_stats['metadata_by_tag'])}. Set norm_tag to one of them."
+        )
+
+    if changed_keys:
+        raise ValueError(
+            f"This checkpoint's {', '.join(changed_keys)} differ from {base_model}'s config.json. Hosted inference runs {base_model}'s architecture, tokenizer and prompt format, and only max_action_horizon may differ. Fine-tune {base_model} with the training script's default options, convert the checkpoint and upload it again."
+        )
+
+    uploaded_names = ("config.json", "norm_stats.json", "model.safetensors.index.json")
+    checkpoint_directory = Path(tempfile.mkdtemp())
+    files = [
+        *(file for file in base_directory.iterdir() if file.suffix != ".safetensors" and file.name not in uploaded_names),
+        upload_directory / "norm_stats.json",
+        *upload_directory.glob("model*.safetensors*"),
+    ]
+
+    for file in files:
+        (checkpoint_directory / file.name).symlink_to(file.resolve())
+
+    (checkpoint_directory / "config.json").write_text(
+        json.dumps(
+            {
+                **{key: value for key, value in config.items() if key not in code_keys},
+                **{key: base_config[key] for key in code_keys if key in base_config},
+            }
+        )
+    )
+    return checkpoint_directory
 
 
 def columns(episodes, keys):
@@ -160,6 +212,16 @@ def load_trainable(molmoact2_policy, path):
     for name, parameter in molmoact2_policy.named_parameters():
         if parameter.requires_grad:
             parameter.copy_(trainable[name])
+
+
+@torch.no_grad()
+def copy_checkpoint(molmoact2_policy, checkpoint_directory):
+    targets = molmoact2_policy.model.state_dict()
+
+    for path in checkpoint_directory.glob("model*.safetensors"):
+        for name, value in load_file(path, device="cuda").items():
+            if name in targets:
+                targets[name].copy_(value)
 
 
 @torch.no_grad()
